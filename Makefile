@@ -91,6 +91,9 @@ endif
 SCHEDULER ?= RR
 CFLAGS += -DSCHED_$(SCHEDULER)
 
+ifeq ($(SCHEDULER),CFS)
+CFLAGS += -DSCHED_CFS
+endif
 LDFLAGS = -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld
@@ -156,6 +159,7 @@ UPROGS=\
 	$U/_proctest\
 	$U/_rrtest\
 	$U/_mlfqtest\
+	$U/_cfstest\
 	$U/_sync\
 
 fs.img: mkfs/mkfs README $(UPROGS)

@@ -113,6 +113,39 @@ found:
   release(&p->lock);
   return 0;
 }
+extern const int nice_weight[];
+
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+  struct proc *p;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  if (nice < -20 || nice > 19)
+    return -1;
+
+  if (pid == 0) {             
+    p = myproc();
+    acquire(&p->lock);
+    goto found;
+  }
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->pid == pid && p->state != UNUSED)
+      goto found;
+    release(&p->lock);
+  }
+  return -1;
+
+found:
+  p->nice   = nice;
+  p->weight = nice_weight[nice + 20];
+  release(&p->lock);
+  return 0;
+}
 
 uint64
 sys_sbrk(void)

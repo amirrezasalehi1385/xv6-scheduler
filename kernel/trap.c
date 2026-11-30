@@ -86,6 +86,9 @@ usertrap(void)
 #ifdef SCHED_MLFQ
     if (mlfq_tick())
       yield();
+#elif defined(SCHED_CFS)
+    if (cfs_tick())
+      yield();
 #else
     yield();
 #endif
@@ -163,6 +166,9 @@ kerneltrap()
   if (which_dev == 2 && myproc() != 0) {
 #ifdef SCHED_MLFQ
     if (mlfq_tick())
+      yield();
+#elif defined(SCHED_CFS)
+    if (cfs_tick())
       yield();
 #else
     yield();

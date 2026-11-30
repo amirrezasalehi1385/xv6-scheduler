@@ -27,7 +27,7 @@ int uptime(void);
 int sync(void);
 int getprocs(struct pinfo *buf, int max);
 int setmlfq(int pid, int queue, int burst, int conf);
-
+int setnice(int pid, int nice);
 // ulib.c
 int stat(const char *, struct stat *);
 char *strcpy(char *, const char *);

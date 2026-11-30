@@ -13,5 +13,5 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 #define QUANTUM_RR  5
-#define AGING_LIMIT 800
+#define AGING_LIMIT 80
 

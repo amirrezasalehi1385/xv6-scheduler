@@ -44,6 +44,35 @@ proc_mapstacks(pagetable_t kpgtbl)
     kvmmap(kpgtbl, va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
   }
 }
+const int nice_weight[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+   9548,  7620,  6100,  4904,  3906,
+   3121,  2501,  1991,  1586,  1277,
+   1024,   820,   655,   526,   423,
+    335,   272,   215,   172,   137,
+    110,    87,    70,    56,    45,
+     36,    29,    23,    18,    15,
+};
+
+#ifdef SCHED_CFS
+static uint64
+min_vruntime(void)
+{
+  uint64 min = 0;
+  int found = 0;
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if((p->state == RUNNABLE || p->state == RUNNING) &&
+      (!found || p->vruntime < min)){
+      min = p->vruntime;
+      found = 1;
+    }
+    release(&p->lock);
+  }
+  return min;
+}
+#endif
 
 // initialize the proc table.
 void
@@ -132,6 +161,8 @@ found:
   p->burst  = 2;
   p->conf   = 50;
   p->qticks = 0;
+  p->nice = 0;
+  p->weight = 1024;
   if(p->pid == 1 || p->pid == 2)   // init و sh
     p->queue = 1;
   // Allocate a trapframe page.
@@ -306,7 +337,14 @@ kfork(void)
   np->parent = p;
   release(&wait_lock);
 
+#ifdef SCHED_CFS
+  uint64 m = min_vruntime();    
+#endif
   acquire(&np->lock);
+#ifdef SCHED_CFS
+  if(np->vruntime < m)
+    np->vruntime = m;
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -473,6 +511,7 @@ proc_getprocs(struct pinfo *buf, int max)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+// caller must NOT hold any p->lock
 
 #ifdef SCHED_MLFQ
 static int rr_last = 0;
@@ -597,6 +636,59 @@ mlfq_age(void)
       }
     }
     release(&p->lock);
+  }
+}
+#elif defined(SCHED_CFS)
+
+static struct proc*
+pick_cfs(void)
+{
+  for(;;){
+    struct proc *best = 0;
+    uint64 bv = 0;
+    int bpid = 0;
+    for(struct proc *p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+      if(p->state == RUNNABLE &&
+         (!best || p->vruntime < bv || (p->vruntime == bv && p->pid < bpid))){
+        best = p;
+        bv = p->vruntime;
+        bpid = p->pid;
+      }
+      release(&p->lock);
+    }
+    if(!best)
+      return 0;
+    acquire(&best->lock);
+    if(best->state == RUNNABLE)
+      return best;           
+    release(&best->lock);
+  }
+}
+void
+scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  for(;;){
+    intr_on();
+    intr_off();
+
+    p = pick_cfs();
+    if(p){
+      p->state = RUNNING;
+      p->slice_ran = 0;
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+    } else {
+      asm volatile("wfi");
+    }
   }
 }
 #else
@@ -752,7 +844,9 @@ void
 wakeup(void *chan)
 {
   struct proc *p;
-
+#ifdef SCHED_CFS
+  uint64 m = min_vruntime();
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->chan == chan) {
@@ -767,6 +861,10 @@ wakeup(void *chan)
         #ifdef SCHED_MLFQ
           p->qenter = ticks;
         #endif
+      #ifdef SCHED_CFS
+        if(p->vruntime < m)
+          p->vruntime = m;
+      #endif
       }
     }
     release(&p->lock);
@@ -783,13 +881,19 @@ kkill(int pid)
 
   if (pid == 0)
     return -1;
-
+#ifdef SCHED_CFS
+  uint64 m = min_vruntime();
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->pid == pid) {
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+      #ifdef SCHED_CFS
+        if(p->vruntime < m)
+          p->vruntime = m;
+      #endif
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -860,8 +964,8 @@ mlfq_tick(void)
   acquire(&p->lock);
   p->qticks++;
 
-  printk("[tick %d cpu%d] pid=%d queue=%d ran=%d\n",
-         ticks, cpuid(), p->pid, p->queue, p->qticks);
+  printk("[tick %d cpu%d] pid=%d queue=%d ran=%d burst=%d conf=%d qenter=%d \n",
+         ticks, cpuid(), p->pid, p->queue, p->qticks, p->burst, p->conf, p->qenter);
 
   if(p->queue == 1 && p->qticks >= QUANTUM_RR)
     preempt = 1;
@@ -869,7 +973,29 @@ mlfq_tick(void)
   release(&p->lock);
   return preempt;
 }
+int
+cfs_tick(void)
+{
+  struct proc *cur = myproc();
+  int total = 0;
 
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    if(p->state == RUNNABLE || p->state == RUNNING)
+      total += p->weight;
+    release(&p->lock);
+  }
+
+  acquire(&cur->lock);
+  cur->vruntime += 1000 * 1024 / cur->weight;
+  cur->slice_ran++;
+  int slice = 12 * cur->weight / total;   // L = 12
+  if(slice < 2)                           // min_gran = 2
+    slice = 2;
+  int preempt = cur->slice_ran >= slice;
+  release(&cur->lock);
+  return preempt;
+}
 // Print a process listing to console.  For debugging.
 // Runs when user types ^P on console.
 // No lock to avoid wedging a stuck machine further.
@@ -897,7 +1023,8 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s nice=%d vruntime=%lu",
+      p->pid, state, p->name, p->nice, p->vruntime);
     printk("\n");
   }
 }
